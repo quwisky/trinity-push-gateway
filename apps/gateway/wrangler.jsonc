@@ -19,10 +19,14 @@
     "APPS": {
       "dev.trinityproject.trinity.android": { "kind": "fcm" },
       "dev.trinityproject.trinity.ios": { "kind": "fcm" },
+      "dev.trinityproject.trinity.web": { "kind": "webpush" },
     },
+    // Who a browser's push service can contact about this gateway: a mailto: or https: URL.
+    "VAPID_SUBJECT": "https://trinityproject.dev",
   },
   // Declares the secret for `wrangler types` so the generated Env is the same with or
-  // without a local .dev.vars. Set the value with `wrangler secret put`.
+  // without a local .dev.vars. Set the value with `wrangler secret put`. VAPID_PRIVATE_KEY
+  // is a secret too, but an optional one: without it only web pushers fail.
   "secrets": { "required": ["FCM_SERVICE_ACCOUNT"] },
   "ratelimits": [
     {
