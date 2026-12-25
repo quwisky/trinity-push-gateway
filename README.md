@@ -3,8 +3,9 @@
 A [Matrix push gateway](https://spec.matrix.org/v1.16/push-gateway-api/) for the
 [Trinity Matrix client](https://github.com/quwisky/trinity-matrix-client), running as a
 Cloudflare Worker on the free tier. It delivers to Android and iOS through FCM HTTP v1;
-FCM relays iOS pushes to APNs. The gateway only ever sees event and room IDs, never
-message content.
+FCM relays iOS pushes to APNs. It delivers to the installed web app through
+[Web Push](https://www.rfc-editor.org/rfc/rfc8030), straight to the browser's push
+service. The gateway only ever sees event and room IDs, never message content.
 
 ## Point Trinity at it
 
@@ -16,8 +17,9 @@ https://push.trinityproject.dev/_matrix/push/v1/notify
 ```
 
 For a custom build, set `environment.push.gatewayUrl` to the same URL instead. Trinity's
-pusher app IDs, `dev.trinityproject.trinity.android` and `dev.trinityproject.trinity.ios`
-(the client's base app ID plus the platform), are allowlisted in
+pusher app IDs, `dev.trinityproject.trinity.android`, `dev.trinityproject.trinity.ios`
+and `dev.trinityproject.trinity.web` (the client's base app ID plus the platform), are
+allowlisted in
 `apps/gateway/wrangler.jsonc`. A build that registers under another base app ID needs its
 own entries in `APPS`.
 
@@ -47,12 +49,14 @@ You need a Cloudflare account, Node 24 and pnpm 12 (`pnpm install` first). Befor
    on `*.workers.dev`.
 
 5. **App IDs.** Edit the `APPS` var in `apps/gateway/wrangler.jsonc`. It maps each
-   accepted pusher app ID to its provider, and only `{ "kind": "fcm" }` exists:
+   accepted pusher app ID to its provider, `{ "kind": "fcm" }` or
+   `{ "kind": "webpush" }`:
 
    ```json
    "APPS": {
      "com.example.app.android": { "kind": "fcm" },
-     "com.example.app.ios": { "kind": "fcm" }
+     "com.example.app.ios": { "kind": "fcm" },
+     "com.example.app.web": { "kind": "webpush" }
    }
    ```
 
@@ -85,6 +89,29 @@ You need a Cloudflare account, Node 24 and pnpm 12 (`pnpm install` first). Befor
 
    It exits 1 if the gateway does not answer 200 or lists the pushkey as rejected. Add
    `--render device` to send `trinity_render: "device"`.
+
+9. **Web Push** (optional). Without this step, or with a key or subject the gateway
+   cannot use, web pushers are kept but nothing is sent to them and the log says why;
+   Android and iOS are unaffected. Generate a VAPID key pair:
+
+   ```sh
+   node apps/gateway/scripts/vapid-keys.mjs
+   ```
+
+   It prints a public key and a private key and writes nothing to disk. Store the
+   private key as a secret, pasting the printed JSON when asked:
+
+   ```sh
+   cd apps/gateway
+   pnpm exec wrangler secret put VAPID_PRIVATE_KEY
+   cd ../..
+   ```
+
+   Set `VAPID_SUBJECT` in `apps/gateway/wrangler.jsonc` to a `mailto:` or `https:` URL
+   a push service can reach you on, then deploy again. Give the public key to the
+   client build as `environment.push.vapidPublicKey`. Browsers tie a subscription to
+   the key it was made with, so replacing the key pair ends every web subscription
+   until the app subscribes again.
 
 `GET /health` returns `200 ok` without contacting FCM.
 
@@ -137,7 +164,8 @@ updates wait for approval on the Dependency Dashboard issue. To enable it:
 - 100,000 requests/day. Beyond that Cloudflare fails requests and homeservers retry
   later.
 - 10 ms CPU per request. RSA signing is native WebCrypto and happens about once an hour
-  per isolate at most.
+  per isolate at most. Each web device costs one P-256 key agreement and one signature,
+  also native.
 - 50 subrequests per invocation. This bounds a request to 10 devices.
 - KV: 1,000 writes/day and 100,000 reads/day. KV holds only the cached OAuth token.
 
@@ -152,6 +180,38 @@ token gets FCM `400 INVALID_ARGUMENT`, which is logged and dropped. To get FCM t
 on iOS the app needs Firebase Messaging (it sets `Messaging.messaging().apnsToken` and
 passes the FCM token on as the pushkey), `GoogleService-Info.plist`, and the Push
 Notifications capability.
+
+### Web pushers
+
+A web pusher follows the shape of Sygnal's `webpush` pushkin:
+
+| Pusher field           | Value                                                       |
+| ---------------------- | ----------------------------------------------------------- |
+| `app_id`               | An app ID mapped to `{ "kind": "webpush" }`                 |
+| `pushkey`              | The subscription's `p256dh` key, base64url without padding  |
+| `data.format`          | `event_id_only`                                             |
+| `data.endpoint`        | The subscription's endpoint URL                             |
+| `data.auth`            | The subscription's `auth` secret, base64url without padding |
+| `data.events_only`     | `true` to get nothing when only an unread count changes     |
+| `data.default_payload` | An object copied into every message, optional               |
+
+Each notification becomes one message, encrypted for the subscription
+([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)) and signed with the VAPID key
+([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)). Its JSON holds the keys of
+`default_payload`, then `room_id`, `event_id` and `unread`; where the homeserver sent
+one of these it replaces a default of the same name. Nothing else is passed on.
+
+The endpoint is a URL the client chose, so only the push services of Chromium browsers
+(`fcm.googleapis.com`), Firefox (`*.push.services.mozilla.com`), Edge
+(`*.notify.windows.com`) and Safari (`*.push.apple.com`) are called, over HTTPS on the
+default port, without following redirects.
+
+A pusher is rejected, so the homeserver deletes it, when its keys are malformed or the
+push service answers 404 or 410. Everything else that is not a success is logged with a
+code and the pusher is kept: an endpoint on another host (`UNKNOWN_PUSH_SERVICE`), a
+message over 3072 bytes (`PAYLOAD_TOO_LARGE`), a missing or unusable VAPID key
+(`VAPID_NOT_CONFIGURED`, `SIGNING_FAILED`), or a refusal such as 403 for a subscription
+made with another VAPID key.
 
 ### Build variants
 
