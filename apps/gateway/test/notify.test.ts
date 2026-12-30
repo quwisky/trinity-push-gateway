@@ -5,6 +5,8 @@ import { TOKEN_URL } from '../src/auth/google';
 import app, { NOTIFY_PATH } from '../src/index';
 import { MAX_BODY_BYTES } from '../src/notify/parse';
 import { fcmSendUrl } from '../src/providers/fcm';
+import { toBase64Url } from '../src/providers/webpush';
+import { makeSubscription, makeVapidKey } from './helpers/keys';
 
 const FCM_URL = fcmSendUrl('trinity-test');
 const ACCESS_TOKEN = 'ya29.test-access-token';
@@ -392,5 +394,150 @@ describe('POST notify', () => {
     expect(deliveries).toContainEqual(
       expect.objectContaining({ appId: APP_ID, outcome: 'ok' }),
     );
+  });
+});
+
+describe('POST notify for a web pusher', () => {
+  const WEB_APP_ID = 'dev.trinityproject.trinity.web';
+  const ENDPOINT = 'https://updates.push.services.mozilla.com/wpush/v2/abc';
+
+  async function webDevice() {
+    const subscription = await makeSubscription();
+    return {
+      subscription,
+      device: {
+        app_id: WEB_APP_ID,
+        pushkey: toBase64Url(subscription.p256dh),
+        data: {
+          endpoint: ENDPOINT,
+          auth: toBase64Url(subscription.auth),
+          events_only: true,
+          default_payload: { trinity_user_id: '@u:x' },
+        },
+      },
+    };
+  }
+
+  function answerPushService(status: number) {
+    const fallback = fetchSpy.getMockImplementation();
+    fetchSpy.mockImplementation((input, init) =>
+      String(input) === ENDPOINT
+        ? Promise.resolve(new Response(null, { status }))
+        : (fallback?.(input, init) ?? Promise.reject(new Error('no fallback'))),
+    );
+  }
+
+  const webCalls = () =>
+    fetchSpy.mock.calls.filter(([url]) => String(url) === ENDPOINT);
+
+  async function withVapid(): Promise<object> {
+    return { ...env, VAPID_PRIVATE_KEY: JSON.stringify(await makeVapidKey()) };
+  }
+
+  it('delivers to a phone and a browser in one request', async () => {
+    const { subscription, device: web } = await webDevice();
+    answerPushService(201);
+
+    const res = await post(body([device('pk1'), web]), await withVapid());
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ rejected: [] });
+    expect(fcmCalls()).toHaveLength(1);
+    expect(webCalls()).toHaveLength(1);
+    const sent = webCalls()[0]?.[1]?.body as Uint8Array;
+    expect(JSON.parse(await subscription.decrypt(sent))).toEqual({
+      trinity_user_id: '@u:x',
+      room_id: '!r:x',
+      event_id: '$e',
+      unread: 2,
+    });
+  });
+
+  it('rejects a subscription that is gone, and only that', async () => {
+    const { device: web } = await webDevice();
+    answerPushService(410);
+
+    const res = await post(body([device('pk1'), web]), await withVapid());
+
+    expect(await res.json()).toEqual({ rejected: [web.pushkey] });
+  });
+
+  it('asks the homeserver to retry when the push service is overloaded', async () => {
+    const { device: web } = await webDevice();
+    answerPushService(503);
+
+    const res = await post(body([web]), await withVapid());
+
+    expect(res.status).toBe(502);
+  });
+
+  it('sends nothing for a count change', async () => {
+    const { device: web } = await webDevice();
+
+    const res = await post(
+      body([web], { counts: { unread: 0 } }),
+      await withVapid(),
+    );
+
+    expect(await res.json()).toEqual({ rejected: [] });
+    expect(webCalls()).toHaveLength(0);
+  });
+
+  it('keeps the pusher and still serves phones while it has no VAPID key', async () => {
+    const { device: web } = await webDevice();
+
+    const res = await post(body([device('pk1'), web]));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ rejected: [] });
+    expect(fcmCalls()).toHaveLength(1);
+    expect(webCalls()).toHaveLength(0);
+  });
+
+  it('never calls an endpoint outside the push services', async () => {
+    const { device: web } = await webDevice();
+    web.data.endpoint = 'https://internal.example/admin';
+
+    const res = await post(body([web]), await withVapid());
+
+    expect(await res.json()).toEqual({ rejected: [] });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('still serves phones when its VAPID setting is broken', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { device: web } = await webDevice();
+
+    const res = await post(body([device('pk1'), web]), {
+      ...env,
+      VAPID_PRIVATE_KEY: '{"kty":"EC"}',
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ rejected: [] });
+    expect(fcmCalls()).toHaveLength(1);
+    expect(webCalls()).toHaveLength(0);
+    expect(String(errors.mock.calls[0]?.[0])).toContain('VAPID_PRIVATE_KEY');
+  });
+
+  it('logs nothing that identifies the subscription or the user', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { device: web } = await webDevice();
+    answerPushService(201);
+
+    await post(body([web]), await withVapid());
+
+    const lines = log.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(lines).toContain('"outcome":"ok"');
+    for (const secret of [
+      web.pushkey,
+      web.data.auth,
+      'push.services.mozilla.com',
+      '@u:x',
+      '!r:x',
+      '$e',
+    ]) {
+      expect(lines).not.toContain(secret);
+    }
   });
 });

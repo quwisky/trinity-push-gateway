@@ -5,6 +5,7 @@ import { errorResponse } from '../errors';
 import { logDelivery } from '../log';
 import { buildFcmMessage } from '../payload';
 import { sendFcm, type Outcome, type SendResult } from '../providers/fcm';
+import { sendWebPush } from '../providers/webpush';
 import { allowPushkey } from '../ratelimit';
 import { MAX_BODY_BYTES, parseNotify } from './parse';
 import { readTextWithLimit } from './read-body';
@@ -71,6 +72,11 @@ export async function handleNotify(
         if (!(await allowPushkey(limiter, pushkey))) {
           logDelivery({ appId, outcome: 'throttled' });
           return { pushkey, outcome: 'ok' };
+        }
+        if (config.apps[appId]?.kind === 'webpush') {
+          const sent = await sendWebPush(notification, device, config.vapid);
+          logDelivery({ appId, ...(sent ?? { outcome: 'skipped' }) });
+          return { pushkey, outcome: sent?.outcome ?? 'ok' };
         }
         const message = await buildFcmMessage(notification, device);
         if (message === null) {

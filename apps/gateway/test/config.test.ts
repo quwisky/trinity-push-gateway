@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { ConfigError, parseConfig } from '../src/config';
+import { describe, expect, it, vi } from 'vitest';
+import { ConfigError, parseConfig, parseVapid } from '../src/config';
 
 const validSa = {
   type: 'service_account',
@@ -11,7 +11,12 @@ const validSa = {
 const apps = { 'dev.trinityproject.trinity.android': { kind: 'fcm' } };
 
 function parse(
-  overrides: { APPS?: unknown; FCM_SERVICE_ACCOUNT?: unknown } = {},
+  overrides: {
+    APPS?: unknown;
+    FCM_SERVICE_ACCOUNT?: unknown;
+    VAPID_PRIVATE_KEY?: unknown;
+    VAPID_SUBJECT?: unknown;
+  } = {},
 ) {
   return parseConfig({
     APPS: apps,
@@ -131,5 +136,76 @@ describe('parseConfig', () => {
     );
     expect(message).toContain('FCM_SERVICE_ACCOUNT.private_key');
     expect(message).not.toContain('SECRETVALUE');
+  });
+});
+
+describe('parseConfig with a VAPID key', () => {
+  // RFC 8292, section 2.4: the key pair of its example, public point first.
+  const x = 'DUfHPKLVFQzVvnCPGyfucbECzPDa7rWbXriLcysAjEc';
+  const y = 'F6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs';
+  const key = { kty: 'EC', crv: 'P-256', x, y, d: 'a'.repeat(43) };
+  const webApps = { 'x.web': { kind: 'webpush' } };
+
+  it('accepts a web app without one, so a deployment can add the key later', () => {
+    expect(parse({ APPS: webApps }).vapid).toBeUndefined();
+  });
+
+  it('reads the key and derives the public key the client subscribes with', () => {
+    const { vapid } = parse({
+      APPS: webApps,
+      VAPID_PRIVATE_KEY: JSON.stringify(key),
+      VAPID_SUBJECT: 'mailto:ops@example.org',
+    });
+    expect(vapid).toEqual({
+      subject: 'mailto:ops@example.org',
+      privateKey: key,
+      publicKey:
+        'BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs',
+    });
+  });
+
+  it.each([
+    ['no JSON', 'not json', 'VAPID_PRIVATE_KEY is not valid JSON'],
+    ['no string', key, 'VAPID_PRIVATE_KEY must be a JSON string'],
+    ['another curve', JSON.stringify({ ...key, crv: 'P-384' }), '.crv'],
+    ['no private part', JSON.stringify({ ...key, d: undefined }), '.d'],
+    ['a short coordinate', JSON.stringify({ ...key, x: 'abc' }), '.x'],
+  ])('refuses a key that is %s, without quoting it', (_name, secret, where) => {
+    const message = messageOf(() =>
+      parseVapid({ VAPID_PRIVATE_KEY: secret, VAPID_SUBJECT: 'mailto:a@b.c' }),
+    );
+    expect(message).toContain(where);
+    expect(message).not.toContain('aaaa');
+  });
+
+  it.each([undefined, '', 'ops@example.org', 'http://example.org', 7])(
+    'refuses the subject %j',
+    (subject) => {
+      expect(
+        messageOf(() =>
+          parseVapid({
+            VAPID_PRIVATE_KEY: JSON.stringify(key),
+            VAPID_SUBJECT: subject,
+          }),
+        ),
+      ).toContain('VAPID_SUBJECT');
+    },
+  );
+
+  it('reports a refused key and goes on without Web Push', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const config = parse({ APPS: webApps, VAPID_PRIVATE_KEY: 'not json' });
+      expect(config.vapid).toBeUndefined();
+      expect(config.serviceAccount.projectId).toBe('p1');
+      expect(errors).toHaveBeenCalledWith(
+        JSON.stringify({
+          event: 'config_error',
+          message: 'VAPID_PRIVATE_KEY is not valid JSON',
+        }),
+      );
+    } finally {
+      errors.mockRestore();
+    }
   });
 });

@@ -1,3 +1,5 @@
 # Copy to .dev.vars for `nx run gateway:dev`. The value is the whole Firebase
 # service-account JSON on one line.
 FCM_SERVICE_ACCOUNT={"type":"service_account",…}
+# Optional, for Web Push: the private key `node scripts/vapid-keys.mjs` prints.
+# VAPID_PRIVATE_KEY={"kty":"EC","crv":"P-256",…}
